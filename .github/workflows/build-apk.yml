@@ -1,0 +1,82 @@
+name: build-apk
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android/sdk/ndk /opt/ghc /usr/local/share/boost /usr/local/lib/android/sdk/system-images || true
+          sudo apt-get clean
+          df -h /
+
+      - name: Checkout with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+          lfs: true
+
+      - name: JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Android SDK packages
+        run: |
+          SDK="$ANDROID_SDK_ROOT"
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.2" "build-tools;37.0.0" "ndk;30.0.16248370" "cmake;3.22.1"
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --component rust-src --target aarch64-linux-android
+          echo "RUST_DIR=$(rustup show home)" >> "$GITHUB_ENV"
+
+      - name: local.properties
+        run: |
+          cat > local.properties <<'EOF'
+          sdk.dir=${{ env.ANDROID_SDK_ROOT }}
+          rust.dir=${{ env.RUST_DIR }}
+          org.gradle.workers.max=4
+          EOF
+          cat local.properties
+
+      - name: Apply UI patch if present
+        run: |
+          if [ -f ci/patch-ui.sh ]; then bash ci/patch-ui.sh; fi
+
+      - name: Build debug APK
+        run: ./gradlew --no-daemon :app:assembleLatestDebug -Pabi=arm64 --stacktrace
+
+      - name: Collect APK
+        run: |
+          mkdir -p out
+          find app/build/outputs/apk -name '*.apk' -print
+          APK=$(find app/build/outputs/apk -name '*.apk' | head -1)
+          cp "$APK" out/tgx.apk
+          ls -l out
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tgx-apk
+          path: out/tgx.apk
+          retention-days: 14
+
+      - name: Publish release
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="build-${{ github.run_number }}-$(date -u +%Y%m%d-%H%M)"
+          gh release create "$TAG" out/tgx.apk --title "$TAG" --notes "Automated build of ${{ github.sha }}"
