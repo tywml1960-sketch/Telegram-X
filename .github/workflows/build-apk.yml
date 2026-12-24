@@ -1,6 +1,11 @@
 name: build-apk
 on:
   workflow_dispatch:
+    inputs:
+      nopatch:
+        description: 'Build pristine source (skip UI patch)'
+        type: boolean
+        default: false
   push:
     branches: [main]
 
@@ -36,6 +41,8 @@ jobs:
           SDK="$ANDROID_SDK_ROOT"
           yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
           yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.2" "build-tools;37.0.0" "ndk;30.0.16248370" "cmake;3.22.1"
+          echo "--- installed ---"
+          ls "$SDK/platforms" "$SDK/ndk" "$SDK/cmake" || true
 
       - name: Rust toolchain
         run: |
@@ -44,21 +51,39 @@ jobs:
 
       - name: local.properties
         run: |
-          cat > local.properties <<'EOF'
-          sdk.dir=${{ env.ANDROID_SDK_ROOT }}
-          rust.dir=${{ env.RUST_DIR }}
+          cat > local.properties <<EOF
+          sdk.dir=$ANDROID_SDK_ROOT
+          rust.dir=$RUST_DIR
           org.gradle.workers.max=4
           EOF
+          echo "--- local.properties ---"
           cat local.properties
 
       - name: Apply UI patch if present
+        if: ${{ inputs.nopatch != true }}
         run: |
-          if [ -f ci/patch-ui.sh ]; then bash ci/patch-ui.sh; fi
+          if [ -f ci/patch-ui.sh ]; then bash ci/patch-ui.sh; else echo "no patch"; fi
 
       - name: Build debug APK
-        run: ./gradlew --no-daemon :app:assembleLatestDebug -Pabi=arm64 --stacktrace
+        shell: bash
+        run: |
+          set -o pipefail
+          java -version 2>&1 | head -3
+          ./gradlew --no-daemon :app:assembleLatestDebug -Pabi=arm64 --stacktrace 2>&1 | tee build.log
+
+      - name: Publish build log on failure
+        if: failure()
+        run: |
+          mkdir -p ci
+          if [ -f build.log ]; then tail -c 400000 build.log > ci/build-log.txt; else echo "no build.log produced" > ci/build-log.txt; fi
+          git config user.name "tgx-ci"
+          git config user.email "ci@users.noreply.github.com"
+          git add -f ci/build-log.txt
+          git commit -m "ci: build log [skip ci]" || true
+          git push || true
 
       - name: Collect APK
+        if: success()
         run: |
           mkdir -p out
           find app/build/outputs/apk -name '*.apk' -print
@@ -67,6 +92,7 @@ jobs:
           ls -l out
 
       - name: Upload artifact
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: tgx-apk
